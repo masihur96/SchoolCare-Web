@@ -98,6 +98,7 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [affectedId, setAffectedId] = useState<string | null>(null);
 
   const getUserSchoolId = () => {
     try {
@@ -204,6 +205,7 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
     setSubmitting(true);
     setErrorMsg('');
     setSuccessMsg('');
+    setAffectedId(null);
     
     try {
       const payload = {
@@ -258,6 +260,8 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
       if (Array.isArray(err.message)) {
           errorText = err.message.join(', ');
       }
+      const uuidMatch = errorText.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+      setAffectedId(uuidMatch ? uuidMatch[0] : null);
       setErrorMsg(errorText);
     } finally {
       setSubmitting(false);
@@ -372,34 +376,51 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
                 </div>
                 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  {assignments.map((assignment, index) => (
-                    <div key={assignment.id} style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr) auto', gap: '1rem', alignItems: 'end', background: 'var(--glass-bg)', padding: '1rem', borderRadius: '0.75rem', border: '1px solid var(--border)' }}>
+                  {assignments.map((assignment, index) => {
+                    const isSubjectMissing = !loadingData && subjects.length > 0 && Boolean(assignment.subject_uid) && !subjects.some(s => s.id === assignment.subject_uid);
+                    const isClassAffected = Boolean(affectedId && assignment.class_uid === affectedId);
+                    const isSubjectAffected = isSubjectMissing || Boolean(affectedId && assignment.subject_uid === affectedId);
+                    const isExaminerAffected = Boolean(affectedId && assignment.examiner_uid === affectedId);
+                    const isRowAffected = isSubjectAffected || isClassAffected || isExaminerAffected || Boolean(affectedId && String(assignment.id) === affectedId);
+
+                    return (
+                    <div key={assignment.id} style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr) auto', gap: '1rem', alignItems: 'end', background: isRowAffected ? 'rgba(239, 68, 68, 0.08)' : 'var(--glass-bg)', padding: '1rem', borderRadius: '0.75rem', border: isRowAffected ? '2px solid var(--destructive)' : '1px solid var(--border)' }}>
+                      {isRowAffected && (
+                        <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: '0.4rem', color: 'var(--destructive)', fontSize: '0.78rem', fontWeight: 600 }}>
+                          <AlertCircle size={14} />
+                          <span>
+                            {isSubjectAffected
+                              ? `Affected item: Subject not found (${assignment.subject_uid})`
+                              : `Affected item (${affectedId})`}
+                          </span>
+                        </div>
+                      )}
                       
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--muted-foreground)' }}>
+                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: isClassAffected ? 'var(--destructive)' : 'var(--muted-foreground)' }}>
                           {t('exams.modal.class') || 'Class'} *
                         </label>
-                        <select className="input" value={assignment.class_uid} onChange={(e) => updateAssignment(assignment.id, 'class_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem' }}>
+                        <select className="input" value={assignment.class_uid} onChange={(e) => updateAssignment(assignment.id, 'class_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem', ...(isClassAffected ? { borderColor: 'var(--destructive)' } : {}) }}>
                           <option value="">{t('exams.modal.selectClass') || 'Select Class'}</option>
                           {classes.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                         </select>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--muted-foreground)' }}>
+                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: isSubjectAffected ? 'var(--destructive)' : 'var(--muted-foreground)' }}>
                           {t('exams.modal.subject') || 'Subject'} *
                         </label>
-                        <select className="input" value={assignment.subject_uid} onChange={(e) => updateAssignment(assignment.id, 'subject_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem' }} disabled={!assignment.class_uid}>
+                        <select className="input" value={assignment.subject_uid} onChange={(e) => updateAssignment(assignment.id, 'subject_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem', ...(isSubjectAffected ? { borderColor: 'var(--destructive)' } : {}) }} disabled={!assignment.class_uid}>
                           <option value="">{t('exams.modal.selectSubject') || 'Select Subject'}</option>
                           {subjects.filter(s => s.classId === assignment.class_uid).map(s => <option key={s.id} value={s.id}>{s.name} {s.code ? `(${s.code})` : ''}</option>)}
                         </select>
                       </div>
 
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
-                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--muted-foreground)' }}>
+                        <label style={{ fontSize: '0.75rem', fontWeight: 600, color: isExaminerAffected ? 'var(--destructive)' : 'var(--muted-foreground)' }}>
                           {t('exams.modal.examiner') || 'Examiner'} *
                         </label>
-                        <select className="input" value={assignment.examiner_uid} onChange={(e) => updateAssignment(assignment.id, 'examiner_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem' }}>
+                        <select className="input" value={assignment.examiner_uid} onChange={(e) => updateAssignment(assignment.id, 'examiner_uid', e.target.value)} style={{ padding: '0.5rem', height: '38px', fontSize: '0.85rem', ...(isExaminerAffected ? { borderColor: 'var(--destructive)' } : {}) }}>
                           <option value="">{t('exams.modal.selectTeacher') || 'Select Teacher'}</option>
                           {teachers.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                         </select>
@@ -431,7 +452,8 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
                         </button>
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
             </div>

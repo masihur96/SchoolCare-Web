@@ -35,7 +35,7 @@ const sections = [
       'Communications: Records of support requests, feedback, and any correspondence you send to us.',
     ],
   },
-  {
+  { 
     id: 'use',
     icon: <Eye size={18} />,
     title: '3. How We Use Your Information',
