@@ -320,22 +320,21 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
   // ── Pre-fill marks form ─────────────────────────────────────────────────────
   useEffect(() => {
     if (!selectedClassId || !selectedSectionId || !selectedSubjectId || !students.length) return;
+    let cancelled = false;
     const run = async () => {
       try {
         const marks = await fetchLatestMarks();
+        if (cancelled) return;
         const filtered = marks.filter(m => m.subjectId === selectedSubjectId);
-        setMarksForm(prev => {
-          const merged = { ...prev };
-          filtered.forEach((m: any) => {
-            if (!merged[m.studentId] || merged[m.studentId].marksObtained === '') {
-              merged[m.studentId] = { marksObtained: m.marksObtained, totalMarks: m.totalMarks };
-            }
-          });
-          return merged;
+        const next: Record<string, { marksObtained: number | string; totalMarks: number | string; loading?: boolean }> = {};
+        filtered.forEach((m: { studentId: string; marksObtained: number | string; totalMarks: number | string }) => {
+          next[m.studentId] = { marksObtained: m.marksObtained, totalMarks: m.totalMarks };
         });
+        setMarksForm(next);
       } catch(e) { console.error(e); }
     };
     run();
+    return () => { cancelled = true; };
   }, [exam.id, selectedClassId, selectedSectionId, selectedSubjectId, students]); // eslint-disable-line
 
   const fmtDate = (d: string) =>
@@ -1109,7 +1108,7 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
                   <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--foreground)' }}>
                     {t('exams.results.selectClass') || 'Select Class'}
                   </label>
-                  <select className="input" value={selectedClassId} onChange={e => setSelectedClassId(e.target.value)}>
+                  <select className="input" value={selectedClassId} onChange={e => { setSelectedClassId(e.target.value); setMarksForm({}); }}>
                     <option value="">{t('exams.results.chooseClass') || '— Choose Class —'}</option>
                     {uniqueClasses.map(c => <option key={c.uuid} value={c.uuid}>{c.name}</option>)}
                   </select>
@@ -1118,7 +1117,7 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
                   <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--foreground)' }}>
                     {t('exams.results.selectSection') || 'Select Section'} {loadingSections && <Loader2 size={12} className="animate-spin inline" />}
                   </label>
-                  <select className="input" value={selectedSectionId} onChange={e => setSelectedSectionId(e.target.value)} disabled={!selectedClassId || loadingSections}>
+                  <select className="input" value={selectedSectionId} onChange={e => { setSelectedSectionId(e.target.value); setMarksForm({}); }} disabled={!selectedClassId || loadingSections}>
                     <option value="">{t('exams.results.chooseSection') || '— Choose Section —'}</option>
                     {sections.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                   </select>
@@ -1127,7 +1126,7 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
                   <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--foreground)' }}>
                     {t('exams.results.selectSubject') || 'Select Subject'}
                   </label>
-                  <select className="input" value={selectedSubjectId} onChange={e => setSelectedSubjectId(e.target.value)} disabled={!selectedClassId}>
+                  <select className="input" value={selectedSubjectId} onChange={e => { setSelectedSubjectId(e.target.value); setMarksForm({}); }} disabled={!selectedClassId}>
                     <option value="">{t('exams.results.chooseSubject') || '— Choose Subject —'}</option>
                     {classSubjects.map(s => <option key={s.uuid} value={s.uuid}>{s.name}</option>)}
                   </select>
