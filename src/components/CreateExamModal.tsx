@@ -99,6 +99,7 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [affectedId, setAffectedId] = useState<string | null>(null);
+  const [filterClass, setFilterClass] = useState<string>('all');
 
   const getUserSchoolId = () => {
     try {
@@ -158,10 +159,43 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
     }
   }, [userSchoolId]);
 
+  const formatNum = (n: number) => (language === 'bn' ? n.toLocaleString('bn-BD') : n.toString());
+
+  const assignmentClassOptions = (() => {
+    const counts = new Map<string, number>();
+    assignments.forEach(a => {
+      if (a.class_uid) {
+        counts.set(a.class_uid, (counts.get(a.class_uid) || 0) + 1);
+      }
+    });
+    const orderedIds = [
+      ...classes.map(c => c.id).filter(id => counts.has(id)),
+      ...Array.from(counts.keys()).filter(id => !classes.some(c => c.id === id)),
+    ];
+    return orderedIds.map(id => ({
+      id,
+      name:
+        classes.find(c => c.id === id)?.name ||
+        examToEdit?.assignments?.find(a => a.class?.uuid === id)?.class?.name ||
+        id,
+      count: counts.get(id) || 0,
+    }));
+  })();
+
+  const activeFilterClass =
+    filterClass === 'all' || assignmentClassOptions.some(c => c.id === filterClass)
+      ? filterClass
+      : 'all';
+
+  const visibleAssignments =
+    examToEdit && activeFilterClass !== 'all'
+      ? assignments.filter(a => a.class_uid === activeFilterClass || !a.class_uid)
+      : assignments;
+
   const handleAddAssignment = () => {
     setAssignments([...assignments, {
       id: Date.now(),
-      class_uid: '',
+      class_uid: activeFilterClass !== 'all' ? activeFilterClass : '',
       subject_uid: '',
       examiner_uid: '',
       date: '',
@@ -196,6 +230,9 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
     for (let i = 0; i < assignments.length; i++) {
       const a = assignments[i];
       if (!a.class_uid || !a.subject_uid || !a.examiner_uid || !a.date) {
+        if (examToEdit && activeFilterClass !== 'all' && a.class_uid && a.class_uid !== activeFilterClass) {
+          setFilterClass('all');
+        }
         const numStr = language === 'bn' ? (i + 1).toLocaleString('bn-BD') : (i + 1).toString();
         setErrorMsg((t('exams.modal.fillAssignment') || 'Please fill in all required fields for assignment #{num}').replace('{num}', numStr));
         return;
@@ -261,7 +298,17 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
           errorText = err.message.join(', ');
       }
       const uuidMatch = errorText.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-      setAffectedId(uuidMatch ? uuidMatch[0] : null);
+      const matchedId = uuidMatch ? uuidMatch[0] : null;
+      setAffectedId(matchedId);
+      if (examToEdit && matchedId && activeFilterClass !== 'all') {
+        const isHidden = assignments.some(
+          a =>
+            a.class_uid !== activeFilterClass &&
+            Boolean(a.class_uid) &&
+            (a.class_uid === matchedId || a.subject_uid === matchedId || a.examiner_uid === matchedId || String(a.id) === matchedId)
+        );
+        if (isHidden) setFilterClass('all');
+      }
       setErrorMsg(errorText);
     } finally {
       setSubmitting(false);
@@ -374,9 +421,47 @@ export default function CreateExamModal({ examToEdit, onClose, onSuccess }: Crea
                     <Plus size={16} /> <span>{t('exams.modal.addClass') || 'Add Class'}</span>
                   </button>
                 </div>
+
+                {examToEdit && (
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem', marginBottom: '1rem', padding: '0.75rem 1rem', background: 'var(--card)', border: '1px solid var(--border)', borderRadius: '0.75rem' }}>
+                    <label htmlFor="edit-exam-class-filter" style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--muted-foreground)', whiteSpace: 'nowrap' }}>
+                      {t('exams.filterByClass') || 'Filter by Class'}
+                    </label>
+                    <select
+                      id="edit-exam-class-filter"
+                      className="input"
+                      value={activeFilterClass}
+                      onChange={(e) => setFilterClass(e.target.value)}
+                      style={{ height: '36px', fontSize: '0.85rem', padding: '0.35rem 0.65rem', maxWidth: '240px' }}
+                    >
+                      <option value="all">
+                        {t('exams.allClasses') || 'All Classes'} ({formatNum(assignments.length)})
+                      </option>
+                      {assignmentClassOptions.map(c => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({formatNum(c.count)})
+                        </option>
+                      ))}
+                    </select>
+                    {activeFilterClass !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => setFilterClass('all')}
+                        className="btn"
+                        style={{ height: '36px', padding: '0 0.65rem', fontSize: '0.8rem', border: '1px solid var(--border)', background: 'var(--background)', color: 'var(--muted-foreground)', display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}
+                      >
+                        <X size={14} />
+                        <span>{t('exams.allClasses') || 'All Classes'}</span>
+                      </button>
+                    )}
+                    <span style={{ marginLeft: 'auto', fontSize: '0.78rem', color: 'var(--muted-foreground)', whiteSpace: 'nowrap' }}>
+                      {formatNum(visibleAssignments.length)} / {formatNum(assignments.length)}
+                    </span>
+                  </div>
+                )}
                 
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-                  {assignments.map((assignment, index) => {
+                  {visibleAssignments.map((assignment, index) => {
                     const isSubjectMissing = !loadingData && subjects.length > 0 && Boolean(assignment.subject_uid) && !subjects.some(s => s.id === assignment.subject_uid);
                     const isClassAffected = Boolean(affectedId && assignment.class_uid === affectedId);
                     const isSubjectAffected = isSubjectMissing || Boolean(affectedId && assignment.subject_uid === affectedId);

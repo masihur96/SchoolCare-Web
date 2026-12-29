@@ -4,7 +4,6 @@ import React, { useState, useEffect } from 'react';
 import { X, Calendar, FileText, Users, Loader2, Download } from 'lucide-react';
 import { useLanguage } from '@/components/language-provider';
 import { getPdfTools } from '@/lib/pdf';
-import type { jsPDF } from 'jspdf';
 
 const API_BASE_URL = 'https://smart-school-backend-production.up.railway.app';
 const getApiToken = () => {
@@ -99,24 +98,263 @@ const studentLabel = (s: StudentEntity) =>
 const rollLabel = (s: StudentEntity) =>
   s.rollNumber || s.roll_number || '—';
 
-// ── PDF drawing helpers ───────────────────────────────────────────────────────
-function fillRect(doc: jsPDF, x: number, y: number, w: number, h: number, color: RGB) {
-  doc.setFillColor(...color);
-  doc.rect(x, y, w, h, 'F');
+// ── HTML / Unicode PDF helpers (uses browser shaping so Bangla/English/any script renders cleanly) ──
+const rgbCss = (c: RGB) => `rgb(${c[0]}, ${c[1]}, ${c[2]})`;
+
+const escapeHtml = (value: string) =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const normText = (value: string | number | null | undefined) =>
+  String(value ?? '').normalize('NFC');
+
+const escText = (value: string | number | null | undefined) =>
+  escapeHtml(normText(value));
+
+const resolveCssUrls = (cssText: string, baseUrl: string) =>
+  cssText.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (match, quote: string, rawUrl: string) => {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /^(data:|blob:|https?:|\/\/)/i.test(trimmed)) return match;
+    try {
+      return `url(${quote}${new URL(trimmed, baseUrl).href}${quote})`;
+    } catch {
+      return match;
+    }
+  });
+
+const quoteFontFamily = (name: string) => {
+  const clean = name.trim().replace(/^['"]+|['"]+$/g, '');
+  if (!clean) return '';
+  if (/^(serif|sans-serif|monospace|cursive|fantasy|system-ui|-apple-system|ui-sans-serif|ui-serif|ui-monospace)$/i.test(clean)) {
+    return clean;
+  }
+  return `"${clean.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+};
+
+const normalizeFontList = (raw: string) =>
+  raw
+    .split(',')
+    .map(quoteFontFamily)
+    .filter(Boolean);
+
+const preloadFontsInDoc = async (targetDoc: Document, families: string[], sampleText: string) => {
+  if (!('fonts' in targetDoc)) return;
+  const preloadText = `${sampleText} ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 অআইঈউঊঋএঐওঔকখগঘঙচছজঝঞটঠডঢণতথদধনপফবভমযরলশষসহড়ঢ়য়বাংলাইংরেজিগণিতবিজ্ঞান০১২৩৪৫৬৭৮৯`;
+  const loads: Promise<unknown>[] = [];
+  for (const fam of families) {
+    const quoted = quoteFontFamily(fam);
+    if (!quoted) continue;
+    for (const weight of ['400', '500', '600', '700']) {
+      loads.push(targetDoc.fonts.load(`${weight} 14px ${quoted}`, preloadText));
+    }
+  }
+  await Promise.allSettled(loads);
+  await targetDoc.fonts.ready;
+};
+
+const collectFontResources = (sampleText: string) => {
+  const fontFaceRules: string[] = [];
+  const externalFontLinks: string[] = [];
+
+  const extractRules = (rules: CSSRuleList | undefined, baseUrl: string) => {
+    if (!rules) return;
+    Array.from(rules).forEach((rule) => {
+      if (rule.type === CSSRule.FONT_FACE_RULE) {
+        fontFaceRules.push(resolveCssUrls(rule.cssText, baseUrl));
+      } else if ('cssRules' in rule) {
+        extractRules((rule as CSSGroupingRule).cssRules, baseUrl);
+      }
+    });
+  };
+
+  Array.from(document.styleSheets).forEach((sheet) => {
+    const baseUrl = sheet.href || window.location.href;
+    try {
+      extractRules(sheet.cssRules, baseUrl);
+    } catch {
+      if (sheet.href && /fonts\.googleapis\.com/i.test(sheet.href)) {
+        externalFontLinks.push(sheet.href);
+      }
+    }
+  });
+
+  const bodyStyle = getComputedStyle(document.body);
+  const outfitFamilies = normalizeFontList(bodyStyle.getPropertyValue('--font-outfit'));
+  const hindFamilies = normalizeFontList(bodyStyle.getPropertyValue('--font-hind-siliguri'));
+  const hasBengali = /[\u0980-\u09FF]/.test(sampleText);
+
+  // Hind Siliguri covers both Bengali and Latin subsets, so prefer it when Bengali text is present
+  // so html2canvas FontMetrics baseline/height match mixed Bangla + English lines seamlessly.
+  const orderedAppFamilies = hasBengali
+    ? [...hindFamilies, '"Hind Siliguri"', ...outfitFamilies, '"Outfit"']
+    : [...outfitFamilies, '"Outfit"', ...hindFamilies, '"Hind Siliguri"'];
+
+  const fallbackFamilies = [
+    '"Noto Sans Bengali"',
+    '"Noto Sans Devanagari"',
+    '"Noto Sans Arabic"',
+    '"Noto Sans"',
+    '"Nirmala UI"',
+    '"SolaimanLipi"',
+    '"Kalpurush"',
+    '"Vrinda"',
+    'system-ui',
+    '-apple-system',
+    'sans-serif',
+  ];
+
+  const fontFamily = Array.from(new Set([...orderedAppFamilies, ...fallbackFamilies])).join(', ');
+  const primaryFamilies = Array.from(
+    new Set([outfitFamilies[0], hindFamilies[0], '"Hind Siliguri"', '"Outfit"'].filter((f): f is string => Boolean(f)))
+  );
+
+  return { fontFaceRules, externalFontLinks, primaryFamilies, fontFamily };
+};
+
+async function withPdfSandbox(
+  pageW: number,
+  pageH: number,
+  sampleText: string,
+  fn: (doc: Document, fontFamily: string) => Promise<void>
+) {
+  const { fontFaceRules, externalFontLinks, primaryFamilies, fontFamily } = collectFontResources(sampleText);
+  const iframe = document.createElement('iframe');
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-10000px';
+  iframe.style.top = '0';
+  iframe.style.width = `${pageW}px`;
+  iframe.style.height = `${pageH}px`;
+  iframe.style.border = '0';
+  iframe.style.pointerEvents = 'none';
+  document.body.appendChild(iframe);
+
+  try {
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error('Unable to initialize PDF render frame');
+
+    const lang = escapeHtml(document.documentElement.lang || 'en');
+    const linksHtml = externalFontLinks
+      .map(href => `<link rel="stylesheet" href="${escapeHtml(href)}">`)
+      .join('\n');
+
+    doc.open();
+    doc.write(`<!doctype html>
+<html lang="${lang}">
+<head>
+<meta charset="utf-8">
+${linksHtml}
+<style>
+${fontFaceRules.join('\n')}
+*, *::before, *::after {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  letter-spacing: 0px !important;
+  font-kerning: normal;
+  font-variant-ligatures: normal;
 }
-function roundedFill(doc: jsPDF, x: number, y: number, w: number, h: number, r: number, fill: RGB, stroke?: RGB) {
-  doc.setFillColor(...fill);
-  if (stroke) doc.setDrawColor(...stroke); else doc.setDrawColor(...fill);
-  doc.roundedRect(x, y, w, h, r, r, stroke ? 'FD' : 'F');
+html, body {
+  width: ${pageW}px;
+  background: #ffffff;
+  color: ${rgbCss(C.navy)};
+  font-family: ${fontFamily};
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.4;
 }
-function footer(doc: jsPDF, pageNum: number) {
-  const W = doc.internal.pageSize.width;
-  const H = doc.internal.pageSize.height;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(7);
-  doc.setTextColor(...C.gray400);
-  doc.text(`Page ${pageNum}`, 14, H - 6);
-  doc.text(`Generated: ${new Date().toLocaleString()}`, W - 14, H - 6, { align: 'right' });
+table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+  table-layout: fixed;
+}
+th, td {
+  font-family: ${fontFamily};
+  word-break: normal;
+  overflow-wrap: normal;
+}
+</style>
+</head>
+<body></body>
+</html>`);
+    doc.close();
+
+    // Wait for any external Google Fonts stylesheets inside the iframe
+    const linkEls = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
+    await Promise.allSettled(
+      linkEls.map(el =>
+        new Promise<void>(resolve => {
+          const link = el as HTMLLinkElement;
+          if (link.sheet) { resolve(); return; }
+          link.addEventListener('load', () => resolve(), { once: true });
+          link.addEventListener('error', () => resolve(), { once: true });
+          setTimeout(resolve, 4000);
+        })
+      )
+    );
+
+    // Preload fonts in BOTH parent document (used by html2canvas FontMetrics + ctx.fillText)
+    // and iframe document (used for DOM layout measurement before capture).
+    await Promise.all([
+      preloadFontsInDoc(document, primaryFamilies, sampleText),
+      preloadFontsInDoc(doc, primaryFamilies, sampleText),
+    ]);
+
+    await fn(doc, fontFamily);
+  } finally {
+    iframe.remove();
+  }
+}
+
+async function waitForLayout(win: Window | null) {
+  if (!win) return;
+  await new Promise<void>(resolve =>
+    win.requestAnimationFrame(() => win.requestAnimationFrame(() => resolve()))
+  );
+}
+
+async function renderPagesToPdf(
+  iframeDoc: Document,
+  pages: HTMLElement[],
+  options: { orientation: 'portrait' | 'landscape'; format: 'a4' | 'a3'; pageW: number; pageH: number; filename: string }
+) {
+  const [{ jsPDF }, html2canvasModule] = await Promise.all([
+    getPdfTools(),
+    import('html2canvas'),
+  ]);
+  const html2canvas = html2canvasModule.default;
+  const doc = new jsPDF({ orientation: options.orientation, unit: 'mm', format: options.format });
+  const pdfW = doc.internal.pageSize.width;
+  const pdfH = doc.internal.pageSize.height;
+
+  for (let i = 0; i < pages.length; i++) {
+    iframeDoc.body.innerHTML = '';
+    iframeDoc.body.appendChild(pages[i]);
+    await waitForLayout(iframeDoc.defaultView);
+
+    const canvas = await html2canvas(pages[i], {
+      scale: 2,
+      useCORS: true,
+      backgroundColor: '#ffffff',
+      logging: false,
+      width: options.pageW,
+      height: options.pageH,
+      windowWidth: options.pageW,
+      windowHeight: options.pageH,
+      x: 0,
+      y: 0,
+      scrollX: 0,
+      scrollY: 0,
+    });
+    if (i > 0) doc.addPage();
+    doc.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, pdfW, pdfH, undefined, 'FAST');
+  }
+
+  doc.save(options.filename);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -415,230 +653,273 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
       const overallGrade = overallPct !== null ? getGrade(overallPct) : '—';
       const isPassed = overallPct !== null && overallPct >= 33;
 
-      // Create Portrait A4 PDF
-      const { jsPDF, autoTable } = await getPdfTools();
-      const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-      const W   = doc.internal.pageSize.width;   // 210mm
-      const H   = doc.internal.pageSize.height;  // 297mm
-
-      // ── 1. HEADER BANNER (Compact & clean 36mm) ──
-      fillRect(doc, 0, 0, W, 36, C.navy);
-      fillRect(doc, 0, 0, W, 3.5, C.primary);
-      fillRect(doc, 0, 36, W, 1.8, C.accent);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(16);
-      doc.setTextColor(...C.white);
-      doc.text(schoolName, W / 2, 14, { align: 'center' });
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(9.5);
-      doc.setTextColor(191, 219, 254);
-      doc.text('OFFICIAL STUDENT EXAMINATION RESULT CARD', W / 2, 22, { align: 'center' });
-
-      doc.setFontSize(8);
-      doc.setTextColor(226, 232, 240);
-      doc.text(
-        `${exam.exam_name}   •   Academic Session: ${fmtDate(exam.start_date)} – ${fmtDate(exam.end_date)}`,
-        W / 2, 30, { align: 'center' }
-      );
-
-      let y = 43;
-
-      // ── 2. STUDENT INFORMATION CARD (Clean 24mm) ──
-      roundedFill(doc, 14, y, W - 28, 23, 3, C.primaryBg, C.primaryLight);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(11);
-      doc.setTextColor(...C.navy);
-      doc.text(name, 20, y + 8);
-
-      const uniqueClassNames = Array.from(new Set(allRows.map(r => r.className))).join(', ');
+      // Create Portrait A4 PDF via browser rendering so Bangla, English, and any Unicode font shape perfectly
+      const pageW = 794;
+      const pageH = 1123;
+      const padX = 52;
+      const innerW = pageW - padX * 2; // 690px
+      const uniqueClassNames = Array.from(new Set(allRows.map(r => normText(r.className)))).join(', ');
       const selSecName = sections.find(s => s.id === selectedSectionId)?.name || '—';
+      const dateIssued = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const generatedAt = new Date().toLocaleString();
+      const sessionText = `${exam.exam_name}   •   Academic Session: ${fmtDate(exam.start_date)} – ${fmtDate(exam.end_date)}`;
 
-      const infoPills = [
-        ['Roll No', roll],
-        ['Class(es)', uniqueClassNames || '—'],
-        ['Section', selSecName],
-        ['Date Issued', new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })]
-      ];
+      const sampleText = [
+        schoolName, exam.exam_name, name, roll, uniqueClassNames, selSecName, dateIssued,
+        ...allRows.map(r => r.subjectName),
+      ].join(' ');
 
-      infoPills.forEach(([label, val], idx) => {
-        const px = 20 + idx * 44;
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.5);
-        doc.setTextColor(...C.primary);
-        doc.text(`${label}:`, px, y + 17);
-        const lw = doc.getTextWidth(`${label}: `);
-        doc.setFont('helvetica', 'normal');
-        doc.setTextColor(...C.gray700);
-        doc.text(val, px + lw, y + 17);
+      const colWidths = [42, 268, 106, 96, 96, 82]; // sum = 690px
+      const colgroupHtml = `<colgroup>${colWidths.map(w => `<col style="width:${w}px">`).join('')}</colgroup>`;
+
+      const fullHeaderHtml = `
+        <div style="width:100%;flex-shrink:0;">
+          <div style="height:13px;background:${rgbCss(C.primary)};"></div>
+          <div style="background:${rgbCss(C.navy)};padding:20px ${padX}px 22px;text-align:center;">
+            <div dir="auto" style="font-size:22px;font-weight:700;color:#ffffff;line-height:1.35;">${escText(schoolName)}</div>
+            <div style="font-size:12.5px;font-weight:500;color:rgb(191,219,254);margin-top:6px;line-height:1.35;">OFFICIAL STUDENT EXAMINATION RESULT CARD</div>
+            <div dir="auto" style="font-size:11px;font-weight:400;color:rgb(226,232,240);margin-top:7px;line-height:1.4;">${escText(sessionText)}</div>
+          </div>
+          <div style="height:7px;background:${rgbCss(C.accent)};"></div>
+        </div>
+      `;
+
+      const contHeaderHtml = `
+        <div style="width:100%;flex-shrink:0;">
+          <div style="background:${rgbCss(C.navy)};padding:12px ${padX}px;text-align:center;">
+            <div dir="auto" style="font-size:11.5px;font-weight:700;color:#ffffff;line-height:1.35;">${escText(`${schoolName}  —  ${exam.exam_name}  —  ${name}  (continued)`)}</div>
+          </div>
+          <div style="height:5px;background:${rgbCss(C.accent)};"></div>
+        </div>
+      `;
+
+      const infoCardHtml = `
+        <div style="margin:24px ${padX}px 20px;padding:14px 20px 16px;background:${rgbCss(C.primaryBg)};border:1px solid ${rgbCss(C.primaryLight)};border-radius:10px;">
+          <div dir="auto" style="font-size:15.5px;font-weight:700;color:${rgbCss(C.navy)};line-height:1.4;margin-bottom:10px;">${escText(name)}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px 24px;font-size:10.5px;line-height:1.45;">
+            ${[
+              ['Roll No', roll],
+              ['Class(es)', uniqueClassNames || '—'],
+              ['Section', selSecName],
+              ['Date Issued', dateIssued],
+            ].map(([lbl, val]) => `
+              <div>
+                <span style="font-weight:700;color:${rgbCss(C.primary)};">${escText(lbl)}: </span>
+                <span dir="auto" style="font-weight:400;color:${rgbCss(C.gray700)};">${escText(val)}</span>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
+
+      const theadHtml = `
+        <thead>
+          <tr>
+            ${[
+              { label: '#', align: 'center' },
+              { label: 'Subject', align: 'left' },
+              { label: 'Marks Obtained', align: 'center' },
+              { label: 'Full Marks', align: 'center' },
+              { label: 'Percentage', align: 'center' },
+              { label: 'Grade', align: 'center' },
+            ].map((h, idx) => `
+              <th style="background:${rgbCss(C.navy)};color:#ffffff;font-weight:700;font-size:10.5px;text-align:${h.align};padding:10px 8px;border-right:${idx < 5 ? `1px solid ${rgbCss(C.gray700)}` : 'none'};line-height:1.35;">${escText(h.label)}</th>
+            `).join('')}
+          </tr>
+        </thead>
+      `;
+
+      const rowHtmls: string[] = allRows.map((r, i) => {
+        const bg = i % 2 === 1 ? rgbCss(C.gray50) : '#ffffff';
+        const gColor = GRADE_COLOR[r.grade] ? rgbCss(GRADE_COLOR[r.grade]) : rgbCss(C.navy);
+        const cells = [
+          { text: String(i + 1), align: 'center', weight: 400, color: rgbCss(C.gray700) },
+          { text: r.subjectName, align: 'left', weight: 700, color: rgbCss(C.navy), autoDir: true },
+          { text: r.obtained !== null ? String(r.obtained) : '—', align: 'center', weight: 400, color: rgbCss(C.gray700) },
+          { text: r.total !== null ? String(r.total) : '—', align: 'center', weight: 400, color: rgbCss(C.gray700) },
+          { text: r.pct !== null ? `${r.pct.toFixed(1)}%` : '—', align: 'center', weight: 400, color: rgbCss(C.gray700) },
+          { text: r.grade, align: 'center', weight: 700, color: gColor },
+        ];
+        return `<tr>${cells.map((c, ci) => `<td ${c.autoDir ? 'dir="auto"' : ''} style="background:${bg};color:${c.color};font-weight:${c.weight};font-size:11.5px;text-align:${c.align};padding:9px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-left:${ci === 0 ? `1px solid ${rgbCss(C.gray200)}` : 'none'};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;vertical-align:middle;">${escText(c.text)}</td>`).join('')}</tr>`;
       });
 
-      y += 29;
+      const overallGradeColor = GRADE_COLOR[overallGrade] ? rgbCss(GRADE_COLOR[overallGrade]) : rgbCss(C.navy);
+      rowHtmls.push(`
+        <tr>
+          <td style="background:${rgbCss(C.primaryLight)};border-bottom:1px solid ${rgbCss(C.gray200)};border-left:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};padding:10px 8px;"></td>
+          <td style="background:${rgbCss(C.primaryLight)};color:${rgbCss(C.navy)};font-weight:700;font-size:11.5px;text-align:left;padding:10px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;">${escText(`GRAND TOTAL (${allRows.length} Subjects)`)}</td>
+          <td style="background:${rgbCss(C.primaryLight)};color:${rgbCss(C.navy)};font-weight:700;font-size:11.5px;text-align:center;padding:10px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;">${hasAnyMarks ? escText(grandObtained) : '—'}</td>
+          <td style="background:${rgbCss(C.primaryLight)};color:${rgbCss(C.navy)};font-weight:700;font-size:11.5px;text-align:center;padding:10px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;">${grandTotal > 0 ? escText(grandTotal) : '—'}</td>
+          <td style="background:${rgbCss(C.primaryLight)};color:${rgbCss(C.navy)};font-weight:700;font-size:11.5px;text-align:center;padding:10px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;">${overallPct !== null ? escText(`${overallPct.toFixed(1)}%`) : '—'}</td>
+          <td style="background:${rgbCss(C.primaryLight)};color:${overallGradeColor};font-weight:700;font-size:12px;text-align:center;padding:10px 8px;border-bottom:1px solid ${rgbCss(C.gray200)};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.45;">${escText(overallGrade)}</td>
+        </tr>
+      `);
 
-      // ── 3. SINGLE TABLE FOR ALL SUBJECTS ──
-      const tableHead = [['#', 'Subject', 'Marks Obtained', 'Full Marks', 'Percentage', 'Grade']];
-      const tableBody = allRows.map((r, i) => [
-        String(i + 1),
-        r.subjectName,
-        r.obtained !== null ? String(r.obtained) : '—',
-        r.total !== null ? String(r.total) : '—',
-        r.pct !== null ? `${r.pct.toFixed(1)}%` : '—',
-        r.grade
-      ]);
-
-      // Grand Total row at bottom of table
-      tableBody.push([
-        '',
-        `GRAND TOTAL (${allRows.length} Subjects)`,
-        hasAnyMarks ? String(grandObtained) : '—',
-        grandTotal > 0 ? String(grandTotal) : '—',
-        overallPct !== null ? `${overallPct.toFixed(1)}%` : '—',
-        overallGrade
-      ]);
-
-      autoTable(doc, {
-        head: tableHead,
-        body: tableBody,
-        startY: y,
-        margin: { left: 14, right: 14 },
-        styles: {
-          fontSize: 8.5,
-          cellPadding: 2.8,
-          lineColor: C.gray200,
-          lineWidth: 0.15,
-          overflow: 'linebreak',
-          valign: 'middle'
-        },
-        headStyles: {
-          fillColor: C.navy as [number, number, number],
-          textColor: C.white as [number, number, number],
-          fontStyle: 'bold',
-          fontSize: 8,
-          halign: 'center'
-        },
-        alternateRowStyles: { fillColor: C.gray50 as [number, number, number] },
-        columnStyles: {
-          0: { halign: 'center', cellWidth: 12 },
-          1: { halign: 'left', cellWidth: 70, fontStyle: 'bold' },
-          2: { halign: 'center', cellWidth: 28 },
-          3: { halign: 'center', cellWidth: 26 },
-          4: { halign: 'center', cellWidth: 26 },
-          5: { halign: 'center', cellWidth: 20, fontStyle: 'bold' },
-        },
-        didParseCell: (data: any) => {
-          const isGrandTotal = data.section === 'body' && data.row.index === tableBody.length - 1;
-          if (isGrandTotal) {
-            data.cell.styles.fontStyle = 'bold';
-            data.cell.styles.fillColor = C.primaryLight;
-            data.cell.styles.textColor = C.navy;
-          }
-          if (data.section === 'body' && data.column.index === 5) {
-            const g = String(data.cell.raw);
-            if (GRADE_COLOR[g]) {
-              data.cell.styles.textColor = GRADE_COLOR[g];
-            }
-          }
-        }
-      });
-
-      y = (doc as any).lastAutoTable.finalY + 8;
-
-      // ── 4. OVERALL RESULT SUMMARY CARD (Clean, compact 30mm) ──
-      const summaryH = 30;
       const bgCard = isPassed ? C.greenLight : C.redLight;
       const borderCard = isPassed ? C.greenBorder : C.redBorder;
       const badgeBg = isPassed ? C.green : C.red;
 
-      roundedFill(doc, 14, y, W - 28, summaryH, 3, bgCard, borderCard);
-
-      // Section label
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(...C.gray500);
-      doc.text('RESULT SUMMARY', 22, y + 8);
-
-      // Pass/Fail badge
-      roundedFill(doc, W - 42, y + 4.5, 26, 8.5, 2.5, badgeBg);
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.5);
-      doc.setTextColor(...C.white);
-      doc.text(isPassed ? 'PASSED' : 'FAILED', W - 29, y + 10, { align: 'center' });
-
-      // Stats row
-      const kpis = [
-        ['Total Marks Obtained', grandTotal > 0 ? `${grandObtained} / ${grandTotal}` : '—'],
-        ['Overall Percentage', overallPct !== null ? `${overallPct.toFixed(2)}%` : '—'],
-        ['Final Grade', overallGrade]
-      ];
-
-      kpis.forEach(([lbl, val], idx) => {
-        const kx = 22 + idx * 52;
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.setTextColor(...C.gray600);
-        doc.text(lbl, kx, y + 17);
-
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(11);
-        if (lbl === 'Final Grade') {
-          const gColor = GRADE_COLOR[val] || C.navy;
-          doc.setTextColor(...gColor);
-        } else {
-          doc.setTextColor(...C.navy);
-        }
-        doc.text(val, kx, y + 25);
-      });
-
-      y += summaryH + 8;
-
-      // ── 5. GRADING SCALE LEGEND (Single thin bar) ──
       const scaleGrades = ['A+ (90-100%)', 'A (80-89%)', 'B+ (70-79%)', 'B (60-69%)', 'C+ (50-59%)', 'C (40-49%)', 'D (33-39%)', 'F (<33%)'];
       const rawGrades   = ['A+', 'A', 'B+', 'B', 'C+', 'C', 'D', 'F'];
-      const barW = (W - 28) / scaleGrades.length;
 
-      scaleGrades.forEach((label, i) => {
-        const bx = 14 + i * barW;
-        const gKey = rawGrades[i];
-        const isCurrent = overallGrade === gKey;
-        const col = GRADE_COLOR[gKey] || C.gray400;
+      const summaryAndLegendHtml = `
+        <div style="margin:26px ${padX}px 0;">
+          <div style="background:${rgbCss(bgCard)};border:1px solid ${rgbCss(borderCard)};border-radius:10px;padding:16px 26px 18px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+              <div style="font-size:11px;font-weight:700;color:${rgbCss(C.gray500)};">RESULT SUMMARY</div>
+              <div style="background:${rgbCss(badgeBg)};color:#ffffff;font-size:10px;font-weight:700;padding:5px 22px;border-radius:8px;line-height:1.2;">${isPassed ? 'PASSED' : 'FAILED'}</div>
+            </div>
+            <div style="display:flex;gap:48px;">
+              ${[
+                ['Total Marks Obtained', grandTotal > 0 ? `${grandObtained} / ${grandTotal}` : '—', rgbCss(C.navy)],
+                ['Overall Percentage', overallPct !== null ? `${overallPct.toFixed(2)}%` : '—', rgbCss(C.navy)],
+                ['Final Grade', overallGrade, overallGradeColor],
+              ].map(([lbl, val, col]) => `
+                <div>
+                  <div style="font-size:10px;color:${rgbCss(C.gray600)};margin-bottom:4px;line-height:1.3;">${escText(lbl)}</div>
+                  <div style="font-size:16px;font-weight:700;color:${col};line-height:1.3;">${escText(val)}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+          <div style="display:flex;gap:4px;margin-top:24px;">
+            ${scaleGrades.map((label, i) => {
+              const gKey = rawGrades[i];
+              const isCurrent = overallGrade === gKey;
+              const col = rgbCss(GRADE_COLOR[gKey] || C.gray400);
+              return `
+                <div style="flex:1;text-align:center;">
+                  <div style="height:9px;background:${col};margin-bottom:5px;"></div>
+                  <div style="font-size:7.8px;font-weight:${isCurrent ? 700 : 400};color:${isCurrent ? col : rgbCss(C.gray600)};line-height:1.3;">${escText(label)}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
 
-        fillRect(doc, bx, y, barW - 1, 2.5, col);
-        doc.setFont('helvetica', isCurrent ? 'bold' : 'normal');
-        doc.setFontSize(5.8);
-        doc.setTextColor(isCurrent ? col[0] : C.gray600[0], isCurrent ? col[1] : C.gray600[1], isCurrent ? col[2] : C.gray600[2]);
-        doc.text(label, bx + (barW - 1) / 2, y + 6.5, { align: 'center' });
+      const sigHtml = `
+        <div style="padding:26px ${padX}px 14px;display:flex;gap:38px;flex-shrink:0;">
+          ${['Class Teacher', 'Exam Controller', 'Principal / Headmaster'].map(title => `
+            <div style="flex:1;text-align:center;">
+              <div style="border-top:1px solid ${rgbCss(C.gray400)};padding-top:7px;font-size:10px;color:${rgbCss(C.gray500)};line-height:1.3;">${escText(title)}</div>
+            </div>
+          `).join('')}
+        </div>
+      `;
+
+      const footerHtml = (pageNum: number) => `
+        <div style="padding:0 ${padX}px 18px;flex-shrink:0;">
+          <div style="text-align:center;font-size:8.5px;color:${rgbCss(C.gray400)};margin-bottom:4px;line-height:1.3;">This is a computer-generated grade card. Issued for academic verification.</div>
+          <div style="display:flex;justify-content:space-between;font-size:9px;color:${rgbCss(C.gray400)};line-height:1.3;">
+            <span>${escText(`Page ${pageNum}`)}</span>
+            <span dir="auto">${escText(`Generated: ${generatedAt}`)}</span>
+          </div>
+        </div>
+      `;
+
+      const filename = `${name.replace(/\s+/g, '_')}_${exam.exam_name.replace(/\s+/g, '_')}_Result.pdf`;
+
+      await withPdfSandbox(pageW, pageH, sampleText, async (iframeDoc) => {
+        const probe = iframeDoc.createElement('div');
+        probe.style.width = `${pageW}px`;
+        probe.innerHTML = `
+          <div data-m="header">${fullHeaderHtml}</div>
+          <div data-m="cont">${contHeaderHtml}</div>
+          <div data-m="info">${infoCardHtml}</div>
+          <div style="padding:0 ${padX}px;">
+            <table style="width:${innerW}px;">${colgroupHtml}${theadHtml}<tbody data-m="tbody">${rowHtmls.join('')}</tbody></table>
+          </div>
+          <div data-m="summary">${summaryAndLegendHtml}</div>
+          <div data-m="sig">${sigHtml}</div>
+          <div data-m="footer">${footerHtml(1)}</div>
+        `;
+        iframeDoc.body.appendChild(probe);
+        await waitForLayout(iframeDoc.defaultView);
+
+        const hHeader = (probe.querySelector('[data-m="header"]') as HTMLElement).getBoundingClientRect().height;
+        const hCont = (probe.querySelector('[data-m="cont"]') as HTMLElement).getBoundingClientRect().height;
+        const hInfo = (probe.querySelector('[data-m="info"]') as HTMLElement).getBoundingClientRect().height;
+        const hThead = (probe.querySelector('thead') as HTMLElement).getBoundingClientRect().height;
+        const hSummary = (probe.querySelector('[data-m="summary"]') as HTMLElement).getBoundingClientRect().height;
+        const hSig = (probe.querySelector('[data-m="sig"]') as HTMLElement).getBoundingClientRect().height;
+        const hFooter = (probe.querySelector('[data-m="footer"]') as HTMLElement).getBoundingClientRect().height;
+        const rowHeights = Array.from(probe.querySelectorAll('[data-m="tbody"] > tr')).map(
+          tr => (tr as HTMLElement).getBoundingClientRect().height
+        );
+
+        const chunks: string[][] = [];
+        let rowIdx = 0;
+        let isFirst = true;
+        while (rowIdx < rowHtmls.length) {
+          const topUsed = isFirst ? hHeader + hInfo : hCont + 20;
+          const avail = pageH - topUsed - hThead - hFooter - 16;
+          let used = 0;
+          const bucket: string[] = [];
+          while (rowIdx < rowHtmls.length) {
+            const rh = rowHeights[rowIdx] || 36;
+            if (bucket.length > 0 && used + rh > avail) break;
+            bucket.push(rowHtmls[rowIdx]);
+            used += rh;
+            rowIdx++;
+          }
+          chunks.push(bucket);
+          isFirst = false;
+        }
+        if (chunks.length === 0) chunks.push([]);
+
+        const lastChunkIdx = chunks.length - 1;
+        const lastUsedHeight = chunks[lastChunkIdx].reduce((sum, _, idx) => {
+          const globalIdx = rowHtmls.length - chunks[lastChunkIdx].length + idx;
+          return sum + (rowHeights[globalIdx] || 36);
+        }, 0);
+        const lastTopUsed = lastChunkIdx === 0 ? hHeader + hInfo : hCont + 20;
+        const summaryFitsOnLast = lastTopUsed + hThead + lastUsedHeight + hSummary + hSig + hFooter <= pageH;
+
+        const pagesSpec: Array<{ isFirst: boolean; rows: string[]; showSummary: boolean; showSig: boolean }> = chunks.map((rows, idx) => ({
+          isFirst: idx === 0,
+          rows,
+          showSummary: idx === lastChunkIdx && summaryFitsOnLast,
+          showSig: idx === lastChunkIdx && summaryFitsOnLast,
+        }));
+
+        if (!summaryFitsOnLast) {
+          pagesSpec.push({ isFirst: false, rows: [], showSummary: true, showSig: true });
+        }
+
+        probe.remove();
+        const pageEls: HTMLElement[] = pagesSpec.map((spec, idx) => {
+          const el = iframeDoc.createElement('div');
+          el.style.width = `${pageW}px`;
+          el.style.height = `${pageH}px`;
+          el.style.background = '#ffffff';
+          el.style.display = 'flex';
+          el.style.flexDirection = 'column';
+          el.style.overflow = 'hidden';
+          el.innerHTML = `
+            ${spec.isFirst ? fullHeaderHtml : contHeaderHtml}
+            ${spec.isFirst ? infoCardHtml : '<div style="height:20px;flex-shrink:0;"></div>'}
+            ${spec.rows.length > 0 ? `
+              <div style="padding:0 ${padX}px;">
+                <table style="width:${innerW}px;">${colgroupHtml}${theadHtml}<tbody>${spec.rows.join('')}</tbody></table>
+              </div>
+            ` : ''}
+            ${spec.showSummary ? summaryAndLegendHtml : ''}
+            <div style="flex:1;"></div>
+            ${spec.showSig ? sigHtml : ''}
+            ${footerHtml(idx + 1)}
+          `;
+          return el;
+        });
+
+        await renderPagesToPdf(iframeDoc, pageEls, {
+          orientation: 'portrait',
+          format: 'a4',
+          pageW,
+          pageH,
+          filename,
+        });
       });
-
-      y += 16;
-
-      // ── 6. SIGNATURE BLOCK & FOOTER (Anchored near bottom) ──
-      const sigY = Math.max(y, H - 28);
-      const sigCols = ['Class Teacher', 'Exam Controller', 'Principal / Headmaster'];
-      const sigColW = (W - 28 - 20) / sigCols.length;
-
-      sigCols.forEach((title, idx) => {
-        const sx = 14 + idx * (sigColW + 10);
-        doc.setDrawColor(...C.gray400);
-        doc.setLineWidth(0.3);
-        doc.line(sx, sigY, sx + sigColW, sigY);
-
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.setTextColor(...C.gray500);
-        doc.text(title, sx + sigColW / 2, sigY + 5, { align: 'center' });
-      });
-
-      footer(doc, 1);
-      doc.setFontSize(6.5);
-      doc.setTextColor(...C.gray400);
-      doc.text(
-        'This is a computer-generated grade card. Issued for academic verification.',
-        W / 2, H - 9, { align: 'center' }
-      );
-
-      doc.save(`${name.replace(/\s+/g, '_')}_${exam.exam_name.replace(/\s+/g, '_')}_Result.pdf`);
     } catch (err) {
       console.error(err);
       alert('Failed to generate PDF. Please try again.');
@@ -697,7 +978,7 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
 
         asgns.forEach(a => {
           if (!a.subject?.uuid) return;
-          const sName = (a.subject.name || 'Subject').trim();
+          const sName = (a.subject.name || 'Subject').normalize('NFC').trim();
           if (!mergedColMap.has(sName)) {
             mergedColMap.set(sName, { subjectName: sName, subjectIds: [], classNames: [] });
           }
@@ -797,36 +1078,43 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
       const passRate   = withMarks.length ? (passCount / withMarks.length) * 100 : 0;
 
       // ── Choose page format dynamically (A3 when many subjects) ─────────────
-      const { jsPDF, autoTable } = await getPdfTools();
       const useA3 = activeRelevantCols.length > 9;
-      const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: useA3 ? 'a3' : 'a4' });
-      const W   = doc.internal.pageSize.width;
-      const H   = doc.internal.pageSize.height;
-
-      // ── HEADER ─────────────────────────────────────────────────────────────
-      fillRect(doc, 0, 0, W, 50, C.navy);
-      fillRect(doc, 0, 0, W,  4, C.primary);
-      fillRect(doc, 0, 50, W, 3, C.accent);
-
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(22);
-      doc.setTextColor(...C.white);
-      doc.text(schoolName, W / 2, 20, { align: 'center' });
-
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
-      doc.setTextColor(147, 197, 253);
-      doc.text('COMPREHENSIVE CLASS EXAMINATION RESULT SHEET', W / 2, 31, { align: 'center' });
-
+      const pageW = useA3 ? 1587 : 1123;
+      const pageH = useA3 ? 1123 : 794;
+      const padX = 48;
+      const innerW = pageW - padX * 2;
       const displayedClasses = Array.from(new Set(activeRelevantCols.flatMap(c => c.classNames))).join(', ') || selClass?.name || '—';
+      const generatedAt = new Date().toLocaleString();
+      const subtitleText = `Class(es): ${displayedClasses}   •   Section: ${selSection?.name ?? '—'}   •   Exam: ${exam.exam_name}   •   ${fmtDate(exam.start_date)} – ${fmtDate(exam.end_date)}`;
 
-      doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5);
-      doc.setTextColor(203, 213, 225);
-      doc.text(
-        `Class(es): ${displayedClasses}   •   Section: ${selSection?.name ?? '—'}   •   Exam: ${exam.exam_name}   •   ${fmtDate(exam.start_date)} – ${fmtDate(exam.end_date)}`,
-        W / 2, 42, { align: 'center' }
-      );
+      const sampleText = [
+        schoolName, exam.exam_name, displayedClasses, selSection?.name || '',
+        ...activeHeaderLabels,
+        ...ranked.map(r => studentLabel(r.st)),
+        ...ranked.map(r => rollLabel(r.st)),
+      ].join(' ');
 
-      // ── STATS CARDS ROW ─────────────────────────────────────────────────────
-      let y = 60;
+      const fullHeaderHtml = `
+        <div style="width:100%;flex-shrink:0;">
+          <div style="height:15px;background:${rgbCss(C.primary)};"></div>
+          <div style="background:${rgbCss(C.navy)};padding:24px ${padX}px 24px;text-align:center;">
+            <div dir="auto" style="font-size:${useA3 ? 30 : 27}px;font-weight:700;color:#ffffff;line-height:1.3;">${escText(schoolName)}</div>
+            <div style="font-size:${useA3 ? 15 : 13.5}px;font-weight:700;color:rgb(147,197,253);margin-top:8px;line-height:1.3;">COMPREHENSIVE CLASS EXAMINATION RESULT SHEET</div>
+            <div dir="auto" style="font-size:${useA3 ? 12 : 11}px;font-weight:400;color:rgb(203,213,225);margin-top:8px;line-height:1.4;">${escText(subtitleText)}</div>
+          </div>
+          <div style="height:10px;background:${rgbCss(C.accent)};"></div>
+        </div>
+      `;
+
+      const contHeaderHtml = `
+        <div style="width:100%;flex-shrink:0;">
+          <div style="background:${rgbCss(C.navy)};padding:12px ${padX}px;text-align:center;">
+            <div dir="auto" style="font-size:11.5px;font-weight:700;color:#ffffff;line-height:1.35;">${escText(`${schoolName}  —  ${exam.exam_name}  —  ${displayedClasses} / ${selSection?.name ?? '—'}  (continued)`)}</div>
+          </div>
+          <div style="height:5px;background:${rgbCss(C.accent)};"></div>
+        </div>
+      `;
+
       type Stat = { label: string; value: string; color: RGB };
       const stats: Stat[] = [
         { label: 'Total Students',  value: students.length.toString(),                           color: C.primary },
@@ -838,171 +1126,262 @@ export default function ExamRoutineModal({ exam, onClose }: ExamRoutineModalProp
           color: passRate >= 80 ? C.green : passRate >= 50 ? C.amber : C.red },
         { label: 'Passed / Total',  value: `${passCount} / ${withMarks.length}`,                color: C.green   },
       ];
-      const cardH   = 23;
-      const cardGap = 3;
-      const cardW   = (W - 28 - (stats.length - 1) * cardGap) / stats.length;
-      stats.forEach(({ label, value, color }, i) => {
-        const sx = 14 + i * (cardW + cardGap);
-        fillRect(doc, sx + 0.7, y + 0.7, cardW, cardH, [215, 219, 227]);
-        roundedFill(doc, sx, y, cardW, cardH, 2, C.white, C.gray200);
-        roundedFill(doc, sx, y, cardW, 3, 1, color);
-        doc.setFont('helvetica', 'bold'); doc.setFontSize(14);
-        doc.setTextColor(...color);
-        doc.text(value, sx + cardW / 2, y + 14, { align: 'center' });
-        doc.setFont('helvetica', 'normal'); doc.setFontSize(5.8);
-        doc.setTextColor(...C.gray500);
-        doc.text(label.toUpperCase(), sx + cardW / 2, y + 20.5, { align: 'center' });
-      });
-      y += cardH + 7;
 
-      // ── RESULTS TABLE ───────────────────────────────────────────────────────
-      const numCols  = 3 + activeHeaderLabels.length + 3;
-      const gradeCI  = numCols - 1;
-      const pctCI    = numCols - 2;
-      const totalCI  = numCols - 3;
+      const statsRowHtml = `
+        <div style="padding:20px ${padX}px 18px;display:flex;gap:11px;flex-shrink:0;">
+          ${stats.map(({ label, value, color }) => `
+            <div style="flex:1;background:#ffffff;border:1px solid ${rgbCss(C.gray200)};border-radius:8px;box-shadow:2px 2px 0 rgb(215,219,227);text-align:center;">
+              <div style="height:10px;background:${rgbCss(color)};border-top-left-radius:7px;border-top-right-radius:7px;"></div>
+              <div style="padding:12px 6px 12px;">
+                <div style="font-size:${useA3 ? 20 : 18}px;font-weight:700;color:${rgbCss(color)};line-height:1.25;">${escText(value)}</div>
+                <div style="font-size:8px;color:${rgbCss(C.gray500)};margin-top:6px;line-height:1.3;">${escText(label.toUpperCase())}</div>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      `;
 
+      // Column widths summing to innerW
+      const rankW = 42;
+      const rollW = 50;
+      const nameW = useA3 ? 175 : 145;
+      const totalW = 74;
+      const pctW = 52;
+      const gradeW = 48;
+      const fixedW = rankW + rollW + nameW + totalW + pctW + gradeW;
+      const subCount = activeRelevantCols.length;
+      const subW = subCount > 0 ? (innerW - fixedW) / subCount : 0;
+      const colWidths = [rankW, rollW, nameW, ...Array(subCount).fill(subW), totalW, pctW, gradeW];
+      const colgroupHtml = `<colgroup>${colWidths.map(w => `<col style="width:${w}px">`).join('')}</colgroup>`;
+
+      const numCols = 3 + subCount + 3;
+      const baseHeadFontSize = subCount > 12 ? 9.2 : 10.2;
+      const cellFontSize = subCount > 12 ? 9.8 : 10.6;
       const tHead = ['Rank', 'Roll', 'Student Name', ...activeHeaderLabels, 'Total', '%', 'Grade'];
-      const tBody = ranked.map(row => {
+
+      const buildTheadHtml = (headFontSize: number) => `
+        <thead>
+          <tr>
+            ${tHead.map((h, ci) => {
+              const lines = normText(h).split('\n').map(line => escapeHtml(line)).join('<br>');
+              return `<th ${ci >= 3 && ci < 3 + subCount ? 'dir="auto"' : ''} style="background:${rgbCss(C.navy)};color:#ffffff;font-weight:700;font-size:${headFontSize}px;text-align:center;padding:${isMultiClass ? '10px 4px' : '9px 4px'};border-right:${ci < numCols - 1 ? `1px solid ${rgbCss(C.gray700)}` : 'none'};line-height:1.4;vertical-align:middle;">${lines}</th>`;
+            }).join('')}
+          </tr>
+        </thead>
+      `;
+
+      const rowHtmls: string[] = ranked.map((row, ri) => {
+        const bg = ri % 2 === 1 ? 'rgb(248,250,252)' : '#ffffff';
         const subCells = row.markCells.map(m => m ? `${m.obtained}/${m.total}` : '—');
-        return [
+        const gradeText = row.pct !== null ? getGrade(row.pct) : '—';
+        const cells = [
           row.rank !== null ? String(row.rank) : '—',
           rollLabel(row.st),
           studentLabel(row.st),
           ...subCells,
           row.hasAny ? `${row.totalObt}/${row.totalMax}` : '—',
-          row.pct   !== null ? `${row.pct.toFixed(1)}%` : '—',
-          row.pct   !== null ? getGrade(row.pct) : '—',
+          row.pct !== null ? `${row.pct.toFixed(1)}%` : '—',
+          gradeText,
         ];
+        const totalCI = numCols - 3;
+        const gradeCI = numCols - 1;
+
+        return `<tr>${cells.map((val, ci) => {
+          let color = rgbCss(C.gray700);
+          let fontWeight = 400;
+          let fontSize = cellFontSize;
+          let align = 'center';
+
+          if (ci === 0) {
+            fontWeight = 700;
+            if (row.rank === 1) color = 'rgb(161,98,7)';
+            else if (row.rank === 2) color = 'rgb(100,116,139)';
+            else if (row.rank === 3) color = 'rgb(180,83,9)';
+          } else if (ci === 2) {
+            align = 'left';
+            fontWeight = 700;
+            color = rgbCss(C.navy);
+          } else if (ci === totalCI) {
+            fontWeight = 700;
+            color = rgbCss(C.navy);
+          } else if (ci === gradeCI) {
+            fontWeight = 700;
+            fontSize = cellFontSize + 1.2;
+            if (GRADE_COLOR[gradeText]) color = rgbCss(GRADE_COLOR[gradeText]);
+          }
+
+          if (row.hasAny && !row.passed && ci >= totalCI) {
+            color = rgbCss(C.red);
+            fontWeight = 700;
+          }
+          if (ci >= 3 && ci < totalCI && val === '—') {
+            color = rgbCss(C.gray400);
+          }
+
+          const padCell = ci === 2 ? '8px 8px' : '8px 4px';
+          return `<td ${ci === 1 || ci === 2 ? 'dir="auto"' : ''} style="background:${bg};color:${color};font-weight:${fontWeight};font-size:${fontSize}px;text-align:${align};padding:${padCell};border-bottom:1px solid ${rgbCss(C.gray200)};border-left:${ci === 0 ? `1px solid ${rgbCss(C.gray200)}` : 'none'};border-right:1px solid ${rgbCss(C.gray200)};line-height:1.4;vertical-align:middle;">${escText(val)}</td>`;
+        }).join('')}</tr>`;
       });
 
-      // Dynamic subject column width — fills available space
-      const fixedW      = 12 + 14 + 36 + 22 + 14 + 13;
-      const availForSub = W - 28 - fixedW;
-      const subColW     = activeRelevantCols.length > 0
-        ? Math.max(18, Math.min(30, availForSub / activeRelevantCols.length))
-        : 22;
+      const grades = ['A+', 'A', 'B+', 'B', 'C+', 'C', 'D', 'F'];
+      const gradeRanges = ['≥90%', '≥80%', '≥70%', '≥60%', '≥50%', '≥40%', '≥33%', '<33%'];
 
-      const colStyles: Record<number, object> = {
-        0:         { halign: 'center', cellWidth: 12, fontStyle: 'bold' },
-        1:         { halign: 'center', cellWidth: 14 },
-        2:         { halign: 'left',   cellWidth: 36, fontStyle: 'bold' },
-        [totalCI]: { halign: 'center', cellWidth: 22, fontStyle: 'bold' },
-        [pctCI]:   { halign: 'center', cellWidth: 14 },
-        [gradeCI]: { halign: 'center', cellWidth: 13, fontStyle: 'bold' },
-      };
-      for (let si = 0; si < activeRelevantCols.length; si++) {
-        colStyles[3 + si] = { halign: 'center', cellWidth: subColW };
-      }
+      const gradeDistHtml = `
+        <div style="padding:20px ${padX}px 0;flex-shrink:0;">
+          <div style="font-size:10px;font-weight:700;color:${rgbCss(C.gray700)};margin-bottom:8px;line-height:1.3;">GRADE DISTRIBUTION</div>
+          <div style="display:flex;gap:8px;">
+            ${grades.map((g, gi) => {
+              const cnt = withMarks.filter(s => s.pct !== null && getGrade(s.pct) === g).length;
+              const col = rgbCss(GRADE_COLOR[g] || C.gray500);
+              return `
+                <div style="flex:1;background:${col};border-radius:8px;padding:10px 6px 8px;text-align:center;color:#ffffff;">
+                  <div style="font-size:22px;font-weight:700;line-height:1.15;">${cnt}</div>
+                  <div style="font-size:10.5px;font-weight:700;margin-top:2px;line-height:1.2;">${escText(g)}</div>
+                  <div style="font-size:8px;font-weight:400;margin-top:2px;color:rgba(255,255,255,0.94);line-height:1.2;">${escText(gradeRanges[gi])}</div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
 
-      autoTable(doc, {
-        head: [tHead],
-        body: tBody,
-        startY: y,
-        styles: {
-          fontSize: 8,
-          cellPadding: { top: 3, bottom: 3, left: 2.5, right: 2.5 },
-          lineColor: C.gray200,
-          lineWidth: 0.2,
-          overflow: 'linebreak',
-          valign: 'middle',
-        },
-        headStyles: {
-          fillColor:     C.navy  as [number, number, number],
-          textColor:     C.white as [number, number, number],
-          fontStyle:     'bold',
-          fontSize:      7.5,
-          halign:        'center',
-          minCellHeight: isMultiClass ? 16 : 11,
-          valign:        'middle',
-        },
-        alternateRowStyles: { fillColor: [248, 250, 252] as [number, number, number] },
-        columnStyles: colStyles,
-        didParseCell: (data: any) => {
-          if (data.section !== 'body') return;
-          if (data.column.index === gradeCI) {
-            const g = String(data.cell.raw);
-            if (GRADE_COLOR[g]) {
-              data.cell.styles.textColor = GRADE_COLOR[g];
-              data.cell.styles.fontSize  = 9;
-            }
-          }
-          if (data.column.index === 0) {
-            const r = parseInt(String(data.cell.raw));
-            if (r === 1) data.cell.styles.textColor = [161,  98,   7];
-            if (r === 2) data.cell.styles.textColor = [100, 116, 139];
-            if (r === 3) data.cell.styles.textColor = [180,  83,   9];
-          }
-          const ri = data.row.index;
-          if (ri < ranked.length && ranked[ri].hasAny && !ranked[ri].passed) {
-            if (data.column.index >= totalCI) {
-              data.cell.styles.textColor = C.red;
-              data.cell.styles.fontStyle = 'bold';
-            }
-          }
-          if (data.column.index >= 3 && data.column.index < totalCI && String(data.cell.raw) === '\u2014') {
-            data.cell.styles.textColor = C.gray400;
-          }
-        },
-        didDrawPage: (data: any) => {
-          if (data.pageNumber > 1) {
-            fillRect(doc, 0, 0, W, 13, C.navy);
-            fillRect(doc, 0, 13, W, 1.5, C.accent);
-            doc.setFont('helvetica', 'bold'); doc.setFontSize(8);
-            doc.setTextColor(...C.white);
-            doc.text(
-              `${schoolName}  \u2014  ${exam.exam_name}  \u2014  ${displayedClasses} / ${selSection?.name}  (continued)`,
-              W / 2, 9, { align: 'center' }
-            );
-          }
-          footer(doc, data.pageNumber);
-        },
-      });
+      const sigHtml = `
+        <div style="padding:18px ${padX}px 12px;flex-shrink:0;">
+          <div style="border-top:1px solid ${rgbCss(C.gray200)};padding-top:18px;display:flex;gap:56px;">
+            ${['Class Teacher', 'Exam Controller', 'Principal / Head Master'].map(lbl => `
+              <div style="flex:1;text-align:center;">
+                <div style="border-top:1px solid ${rgbCss(C.gray400)};padding-top:6px;font-size:10px;color:${rgbCss(C.gray500)};line-height:1.3;">${escText(lbl)}</div>
+              </div>
+            `).join('')}
+          </div>
+        </div>
+      `;
 
-      const lastY = (doc as any).lastAutoTable.finalY;
+      const footerHtml = (pageNum: number) => `
+        <div style="padding:0 ${padX}px 14px;display:flex;justify-content:space-between;font-size:9px;color:${rgbCss(C.gray400)};line-height:1.3;flex-shrink:0;">
+          <span>${escText(`Page ${pageNum}`)}</span>
+          <span dir="auto">${escText(`Generated: ${generatedAt}`)}</span>
+        </div>
+      `;
 
-      // ── GRADE DISTRIBUTION ──────────────────────────────────────────────────
-      const grades      = ['A+', 'A', 'B+', 'B', 'C+', 'C', 'D', 'F'];
-      const gradeRanges = ['\u226590%', '\u226580%', '\u226570%', '\u226560%', '\u226550%', '\u226540%', '\u226533%', '<33%'];
-      if (lastY + 36 < H - 24) {
-        const gdY = lastY + 9;
-        doc.setFont('helvetica', 'bold'); doc.setFontSize(7.5);
-        doc.setTextColor(...C.gray700);
-        doc.text('GRADE DISTRIBUTION', 14, gdY);
-        const gdW = (W - 28) / grades.length - 2;
-        let gdx = 14;
-        grades.forEach((g, gi) => {
-          const cnt = withMarks.filter(s => s.pct !== null && getGrade(s.pct) === g).length;
-          const col = GRADE_COLOR[g] || C.gray500;
-          roundedFill(doc, gdx, gdY + 4, gdW, 20, 2.5, col);
-          doc.setFont('helvetica', 'bold'); doc.setFontSize(18);
-          doc.setTextColor(...C.white);
-          doc.text(String(cnt), gdx + gdW / 2, gdY + 16, { align: 'center' });
-          doc.setFont('helvetica', 'bold'); doc.setFontSize(8);
-          doc.text(g, gdx + gdW / 2, gdY + 21.5, { align: 'center' });
-          doc.setFont('helvetica', 'normal'); doc.setFontSize(6);
-          doc.text(gradeRanges[gi], gdx + gdW / 2, gdY + 25.5, { align: 'center' });
-          gdx += gdW + 2;
-        });
-      }
-
-      // ── SIGNATURE ROW ───────────────────────────────────────────────────────
-      const sigY = H - 16;
-      doc.setDrawColor(...C.gray200); doc.setLineWidth(0.4);
-      doc.line(14, sigY - 4, W - 14, sigY - 4);
-      const sigLabels = ['Class Teacher', 'Exam Controller', 'Principal / Head Master'];
-      const sigLineW  = (W - 28 - 30) / sigLabels.length;
-      sigLabels.forEach((lbl, i) => {
-        const sx = 14 + i * (sigLineW + 15);
-        doc.setDrawColor(...C.gray400); doc.setLineWidth(0.3);
-        doc.line(sx, sigY + 1, sx + sigLineW, sigY + 1);
-        doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5);
-        doc.setTextColor(...C.gray500);
-        doc.text(lbl, sx + sigLineW / 2, sigY + 6.5, { align: 'center' });
-      });
-
-      const filename = `${exam.exam_name}_${selClass?.name}_${selSection?.name}_ClassResult.pdf`
+      const filename = `${exam.exam_name}_${selClass?.name || 'Class'}_${selSection?.name || 'Section'}_ClassResult.pdf`
+        .normalize('NFC')
         .replace(/\s+/g, '_');
-      doc.save(filename);
+
+      await withPdfSandbox(pageW, pageH, sampleText, async (iframeDoc) => {
+        let fittedHeadFontSize = baseHeadFontSize;
+        const theadHtmlInit = buildTheadHtml(fittedHeadFontSize);
+        const probe = iframeDoc.createElement('div');
+        probe.style.width = `${pageW}px`;
+        probe.innerHTML = `
+          <div data-m="header">${fullHeaderHtml}</div>
+          <div data-m="cont">${contHeaderHtml}</div>
+          <div data-m="stats">${statsRowHtml}</div>
+          <div style="padding:0 ${padX}px;">
+            <table style="width:${innerW}px;">${colgroupHtml}${theadHtmlInit}<tbody data-m="tbody">${rowHtmls.join('')}</tbody></table>
+          </div>
+          <div data-m="dist">${gradeDistHtml}</div>
+          <div data-m="sig">${sigHtml}</div>
+          <div data-m="footer">${footerHtml(1)}</div>
+        `;
+        iframeDoc.body.appendChild(probe);
+        await waitForLayout(iframeDoc.defaultView);
+
+        // Shrink subject header font size if any single unbreakable word (e.g. Bangla) overflows its column,
+        // keeping words intact so conjunct shaping is never broken by mid-word wrapping.
+        while (fittedHeadFontSize > 6.8) {
+          const thEls = Array.from(probe.querySelectorAll('thead th')) as HTMLElement[];
+          const hasOverflow = thEls.some(th => th.scrollWidth > th.clientWidth + 1);
+          if (!hasOverflow) break;
+          fittedHeadFontSize = Number((fittedHeadFontSize - 0.5).toFixed(1));
+          thEls.forEach(th => { th.style.fontSize = `${fittedHeadFontSize}px`; });
+        }
+        await waitForLayout(iframeDoc.defaultView);
+        const theadHtml = buildTheadHtml(fittedHeadFontSize);
+
+        const hHeader = (probe.querySelector('[data-m="header"]') as HTMLElement).getBoundingClientRect().height;
+        const hCont = (probe.querySelector('[data-m="cont"]') as HTMLElement).getBoundingClientRect().height;
+        const hStats = (probe.querySelector('[data-m="stats"]') as HTMLElement).getBoundingClientRect().height;
+        const hThead = (probe.querySelector('thead') as HTMLElement).getBoundingClientRect().height;
+        const hDist = (probe.querySelector('[data-m="dist"]') as HTMLElement).getBoundingClientRect().height;
+        const hSig = (probe.querySelector('[data-m="sig"]') as HTMLElement).getBoundingClientRect().height;
+        const hFooter = (probe.querySelector('[data-m="footer"]') as HTMLElement).getBoundingClientRect().height;
+        const rowHeights = Array.from(probe.querySelectorAll('[data-m="tbody"] > tr')).map(
+          tr => (tr as HTMLElement).getBoundingClientRect().height
+        );
+
+        const chunks: string[][] = [];
+        let rowIdx = 0;
+        let isFirst = true;
+        while (rowIdx < rowHtmls.length) {
+          const topUsed = isFirst ? hHeader + hStats : hCont + 18;
+          const avail = pageH - topUsed - hThead - hFooter - 12;
+          let used = 0;
+          const bucket: string[] = [];
+          while (rowIdx < rowHtmls.length) {
+            const rh = rowHeights[rowIdx] || 32;
+            if (bucket.length > 0 && used + rh > avail) break;
+            bucket.push(rowHtmls[rowIdx]);
+            used += rh;
+            rowIdx++;
+          }
+          chunks.push(bucket);
+          isFirst = false;
+        }
+        if (chunks.length === 0) chunks.push([]);
+
+        const lastChunkIdx = chunks.length - 1;
+        const lastUsedHeight = chunks[lastChunkIdx].reduce((sum, _, idx) => {
+          const globalIdx = rowHtmls.length - chunks[lastChunkIdx].length + idx;
+          return sum + (rowHeights[globalIdx] || 32);
+        }, 0);
+        const lastTopUsed = lastChunkIdx === 0 ? hHeader + hStats : hCont + 18;
+        const distAndSigFit = lastTopUsed + hThead + lastUsedHeight + hDist + hSig + hFooter <= pageH;
+
+        const pagesSpec: Array<{ isFirst: boolean; rows: string[]; showDist: boolean; showSig: boolean }> = chunks.map((rows, idx) => ({
+          isFirst: idx === 0,
+          rows,
+          showDist: idx === lastChunkIdx && distAndSigFit,
+          showSig: idx === lastChunkIdx && distAndSigFit,
+        }));
+
+        if (!distAndSigFit) {
+          pagesSpec.push({ isFirst: false, rows: [], showDist: true, showSig: true });
+        }
+
+        probe.remove();
+        const pageEls: HTMLElement[] = pagesSpec.map((spec, idx) => {
+          const el = iframeDoc.createElement('div');
+          el.style.width = `${pageW}px`;
+          el.style.height = `${pageH}px`;
+          el.style.background = '#ffffff';
+          el.style.display = 'flex';
+          el.style.flexDirection = 'column';
+          el.style.overflow = 'hidden';
+          el.innerHTML = `
+            ${spec.isFirst ? fullHeaderHtml : contHeaderHtml}
+            ${spec.isFirst ? statsRowHtml : '<div style="height:18px;flex-shrink:0;"></div>'}
+            ${spec.rows.length > 0 ? `
+              <div style="padding:0 ${padX}px;">
+                <table style="width:${innerW}px;">${colgroupHtml}${theadHtml}<tbody>${spec.rows.join('')}</tbody></table>
+              </div>
+            ` : ''}
+            ${spec.showDist ? gradeDistHtml : ''}
+            <div style="flex:1;"></div>
+            ${spec.showSig ? sigHtml : ''}
+            ${footerHtml(idx + 1)}
+          `;
+          return el;
+        });
+
+        await renderPagesToPdf(iframeDoc, pageEls, {
+          orientation: 'landscape',
+          format: useA3 ? 'a3' : 'a4',
+          pageW,
+          pageH,
+          filename,
+        });
+      });
     } catch(err) {
       console.error(err);
       alert(t('exams.results.pdfGenFailed') || 'Failed to generate class result PDF. Please try again.');
