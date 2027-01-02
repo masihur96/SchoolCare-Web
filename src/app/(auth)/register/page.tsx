@@ -4,35 +4,60 @@ import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
-  Eye, EyeOff, GraduationCap, ArrowRight, ArrowLeft,
+  Eye, EyeOff, ArrowRight, ArrowLeft,
   ShieldCheck, CheckCircle2, User, Mail, Phone, Lock,
-  Sparkles, Building2, BadgeCheck, Zap, Briefcase, ChevronDown
+  Sparkles, Building2, BadgeCheck, Zap, Briefcase, ChevronDown,
+  MapPin, Image as ImageIcon
 } from 'lucide-react';
 
 import { ThemeToggle } from '@/components/theme-toggle';
 import { useLanguage } from '@/components/language-provider';
 import { LanguageToggle } from '@/components/language-toggle';
+import { decodeJwt, getCachedUserRole } from '@/lib/auth';
 
 type FormData = {
   name: string;
   email: string;
-  phone: string;
   password: string;
-  role: string;
+  phone: string;
+  address: string;
   designation: string;
+  avatar: string;
+  schoolName: string;
+  schoolAddress: string;
+  schoolPhone: string;
+  schoolEmail: string;
+  schoolAvatar: string;
 };
+
+const isValidHttpUrl = (value: string) => {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function RegisterPage() {
   const router = useRouter();
   const { t } = useLanguage();
-  const [step, setStep] = useState(1); // 1 = personal info, 2 = security
+  const [step, setStep] = useState<1 | 2 | 3>(1); // 1 = personal info, 2 = security, 3 = school setup
   const [formData, setFormData] = useState<FormData>({
     name: '',
     email: '',
-    phone: '',
     password: '',
-    role: 'admin',
+    phone: '',
+    address: '',
     designation: 'Principal',
+    avatar: '',
+    schoolName: '',
+    schoolAddress: '',
+    schoolPhone: '',
+    schoolEmail: '',
+    schoolAvatar: '',
   });
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -44,7 +69,8 @@ export default function RegisterPage() {
     setMounted(true); 
     const token = localStorage.getItem('token') || localStorage.getItem('accessToken');
     if (token) {
-      router.replace('/dashboard');
+      const role = getCachedUserRole();
+      router.replace(role === 'superadmin' ? '/superadmin/dashboard' : '/dashboard');
     }
   }, [router]);
 
@@ -60,62 +86,145 @@ export default function RegisterPage() {
 
   const handleStep1 = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.name || !formData.email || !formData.phone) {
+    const name = formData.name.trim();
+    const email = formData.email.trim();
+    const phone = formData.phone.trim();
+    const address = formData.address.trim();
+    const avatar = formData.avatar.trim();
+
+    if (!name || !email || !phone || !address) {
       setError('Please fill in all required fields.');
+      return;
+    }
+    if (!EMAIL_REGEX.test(email)) {
+      setError('Please enter a valid email address.');
+      return;
+    }
+    if (avatar && !isValidHttpUrl(avatar)) {
+      setError('Please enter a valid http:// or https:// avatar URL.');
       return;
     }
     setError('');
     setStep(2);
   };
 
+  const handleStep2 = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formData.password) {
+      setError('Please enter a password.');
+      return;
+    }
+    if (formData.password.length < 8) {
+      setError('Password must be at least 8 characters long.');
+      return;
+    }
+    setError('');
+    setStep(3);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData.password) { setError('Please enter a password.'); return; }
-    if (formData.password.length < 8) { setError('Password must be at least 8 characters long.'); return; }
+    const schoolName = formData.schoolName.trim();
+    const schoolAddress = formData.schoolAddress.trim();
+    const schoolPhone = formData.schoolPhone.trim();
+    const schoolEmail = formData.schoolEmail.trim();
+    const schoolAvatar = formData.schoolAvatar.trim();
+
+    if (!schoolName || !schoolAddress || !schoolPhone || !schoolEmail) {
+      setError('Please fill in all required school details.');
+      return;
+    }
+    if (!EMAIL_REGEX.test(schoolEmail)) {
+      setError('Please enter a valid school email address.');
+      return;
+    }
+    if (schoolAvatar && !isValidHttpUrl(schoolAvatar)) {
+      setError('Please enter a valid http:// or https:// school logo URL.');
+      return;
+    }
+
     setLoading(true);
     setError('');
 
+    const name = formData.name.trim();
+    const email = formData.email.trim();
+    const phone = formData.phone.trim();
+    const address = formData.address.trim();
+    const designation = formData.designation.trim();
+    const avatar = formData.avatar.trim();
+
+    const payload = {
+      name,
+      email,
+      password: formData.password,
+      phone,
+      address,
+      designation,
+      avatar:
+        avatar ||
+        `https://ui-avatars.com/api/?name=${encodeURIComponent(name || 'Admin')}`,
+      schoolName,
+      schoolAddress,
+      schoolPhone,
+      schoolEmail,
+      schoolAvatar:
+        schoolAvatar ||
+        `https://ui-avatars.com/api/?name=${encodeURIComponent(schoolName || 'School')}`,
+    };
+
     try {
-      const response = await fetch('https://smart-school-backend-production.up.railway.app/users', {
+      const response = await fetch('https://smart-school-backend-production.up.railway.app/auth/register', {
         method: 'POST',
         headers: { 'accept': '*/*', 'Content-Type': 'application/json' },
-        body: JSON.stringify(formData),
+        body: JSON.stringify(payload),
       });
 
       if (!response.ok) {
         const errData = await response.json().catch(() => ({}));
-        throw new Error(errData.message || 'Registration failed. Please check your details.');
+        const message = Array.isArray(errData?.message)
+          ? errData.message.join(', ')
+          : errData?.message;
+        throw new Error(message || 'Registration failed. Please check your details.');
       }
 
       let token = '';
       let rToken = '';
+      let role = '';
       try {
         const data = await response.json();
         token = data.accessToken || data.token || data.data?.accessToken || data.data?.token || '';
         rToken = data.refreshToken || data.data?.refreshToken || '';
+        role = (data.user?.role || data.data?.user?.role || data.role || data.data?.role || '').toLowerCase();
       } catch { /* ignore */ }
-
-      if (token) { localStorage.setItem('accessToken', token); localStorage.setItem('token', token); }
-      if (rToken) { localStorage.setItem('refreshToken', rToken); }
 
       if (!token) {
         const loginRes = await fetch('https://smart-school-backend-production.up.railway.app/auth/login', {
           method: 'POST',
           headers: { 'accept': '*/*', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier: formData.email, password: formData.password }),
+          body: JSON.stringify({ identifier: payload.email, password: payload.password }),
         });
         if (loginRes.ok) {
           const loginData = await loginRes.json();
           token = loginData.accessToken || loginData.token || loginData.data?.accessToken || loginData.data?.token || '';
           rToken = loginData.refreshToken || loginData.data?.refreshToken || '';
-          if (token) { localStorage.setItem('accessToken', token); localStorage.setItem('token', token); }
-          if (rToken) { localStorage.setItem('refreshToken', rToken); }
+          role = role || (loginData.user?.role || loginData.data?.user?.role || loginData.role || loginData.data?.role || '').toLowerCase();
         }
       }
 
-      router.push('/create-school');
-    } catch (err: any) {
-      setError(err.message);
+      if (token) {
+        localStorage.setItem('accessToken', token);
+        localStorage.setItem('token', token);
+        if (rToken) {
+          localStorage.setItem('refreshToken', rToken);
+        }
+        const resolvedRole = (role || decodeJwt(token)?.role || 'admin').toLowerCase();
+        localStorage.setItem('userRole', resolvedRole);
+        router.push(resolvedRole === 'superadmin' ? '/superadmin/dashboard' : '/dashboard');
+      } else {
+        router.push('/login');
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Registration failed. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -272,10 +381,10 @@ export default function RegisterPage() {
             </div>
 
             <h2 className="reg-card-title">
-              {step === 1 ? t('auth.reg.step1.title') : t('auth.reg.step2.title')}
+              {step === 1 ? t('auth.reg.step1.title') : step === 2 ? t('auth.reg.step2.title') : t('auth.reg.step3.title')}
             </h2>
             <p className="reg-card-subtitle">
-              {step === 1 ? t('auth.reg.step1.sub') : t('auth.reg.step2.sub')}
+              {step === 1 ? t('auth.reg.step1.sub') : step === 2 ? t('auth.reg.step2.sub') : t('auth.reg.step3.sub')}
             </p>
 
             {/* Sleek Segmented Stepper */}
@@ -284,11 +393,11 @@ export default function RegisterPage() {
                 <div className="reg-step-bar-line" />
                 <span className="reg-step-text">1. Account Details</span>
               </div>
-              <div className={`reg-step-item ${step === 2 ? 'active' : ''}`}>
+              <div className={`reg-step-item ${step === 2 ? 'active' : step > 2 ? 'done' : 'upcoming'}`}>
                 <div className="reg-step-bar-line" />
                 <span className="reg-step-text">2. Account Security</span>
               </div>
-              <div className="reg-step-item upcoming">
+              <div className={`reg-step-item ${step === 3 ? 'active' : 'upcoming'}`}>
                 <div className="reg-step-bar-line" />
                 <span className="reg-step-text">3. School Setup</span>
               </div>
@@ -363,6 +472,43 @@ export default function RegisterPage() {
                   <div className="reg-field-line" />
                 </div>
 
+                {/* Address */}
+                <div className={`reg-field ${isActiveField('address') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><MapPin size={15} /></div>
+                  <input
+                    id="address"
+                    type="text"
+                    className="reg-input"
+                    value={formData.address}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('address', true)}
+                    onBlur={() => setFocusState('address', false)}
+                    required
+                    autoComplete="street-address"
+                    placeholder=" "
+                  />
+                  <label htmlFor="address" className="reg-float-label">{t('auth.reg.address')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
+                {/* Avatar URL (optional) */}
+                <div className={`reg-field ${isActiveField('avatar') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><ImageIcon size={15} /></div>
+                  <input
+                    id="avatar"
+                    type="url"
+                    className="reg-input"
+                    value={formData.avatar}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('avatar', true)}
+                    onBlur={() => setFocusState('avatar', false)}
+                    autoComplete="url"
+                    placeholder=" "
+                  />
+                  <label htmlFor="avatar" className="reg-float-label">{t('auth.reg.avatar')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
                 {/* Designation / Role Selector */}
                 <div className={`reg-field reg-select-wrap ${isActiveField('designation') ? 'active' : ''}`}>
                   <div className="reg-field-icon"><Briefcase size={15} /></div>
@@ -409,7 +555,7 @@ export default function RegisterPage() {
 
             {/* ── STEP 2: Password ── */}
             {step === 2 && (
-              <form onSubmit={handleSubmit} className="reg-form" noValidate>
+              <form onSubmit={handleStep2} className="reg-form" noValidate>
 
                 {/* Admin recap summary */}
                 <div className="reg-user-summary">
@@ -464,6 +610,129 @@ export default function RegisterPage() {
                   ))}
                 </div>
 
+                <button id="reg-step2-next-btn" type="submit" className="reg-submit">
+                  <span>{t('auth.reg.continue')}</span>
+                  <ArrowRight size={16} />
+                </button>
+
+                <button
+                  type="button"
+                  className="reg-back-btn"
+                  onClick={() => { setStep(1); setError(''); }}
+                >
+                  <ArrowLeft size={14} /> {t('auth.reg.back')}
+                </button>
+              </form>
+            )}
+
+            {/* ── STEP 3: School setup ── */}
+            {step === 3 && (
+              <form onSubmit={handleSubmit} className="reg-form" noValidate>
+
+                {/* Admin recap summary */}
+                <div className="reg-user-summary">
+                  <User size={13} />
+                  <span>{formData.name || 'Lead Admin'}</span>
+                  <span className="reg-user-summary-dot" />
+                  <span>{formData.designation}</span>
+                  <span className="reg-user-summary-dot" />
+                  <span style={{ opacity: 0.85 }}>{formData.email}</span>
+                </div>
+
+                {/* School Name */}
+                <div className={`reg-field ${isActiveField('schoolName') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><Building2 size={15} /></div>
+                  <input
+                    id="schoolName"
+                    type="text"
+                    className="reg-input"
+                    value={formData.schoolName}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('schoolName', true)}
+                    onBlur={() => setFocusState('schoolName', false)}
+                    required
+                    autoComplete="organization"
+                    placeholder=" "
+                  />
+                  <label htmlFor="schoolName" className="reg-float-label">{t('auth.reg.schoolName')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
+                {/* School Address */}
+                <div className={`reg-field ${isActiveField('schoolAddress') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><MapPin size={15} /></div>
+                  <input
+                    id="schoolAddress"
+                    type="text"
+                    className="reg-input"
+                    value={formData.schoolAddress}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('schoolAddress', true)}
+                    onBlur={() => setFocusState('schoolAddress', false)}
+                    required
+                    autoComplete="street-address"
+                    placeholder=" "
+                  />
+                  <label htmlFor="schoolAddress" className="reg-float-label">{t('auth.reg.schoolAddress')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
+                {/* School Phone */}
+                <div className={`reg-field ${isActiveField('schoolPhone') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><Phone size={15} /></div>
+                  <input
+                    id="schoolPhone"
+                    type="tel"
+                    className="reg-input"
+                    value={formData.schoolPhone}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('schoolPhone', true)}
+                    onBlur={() => setFocusState('schoolPhone', false)}
+                    required
+                    autoComplete="tel"
+                    placeholder=" "
+                  />
+                  <label htmlFor="schoolPhone" className="reg-float-label">{t('auth.reg.schoolPhone')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
+                {/* School Email */}
+                <div className={`reg-field ${isActiveField('schoolEmail') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><Mail size={15} /></div>
+                  <input
+                    id="schoolEmail"
+                    type="email"
+                    className="reg-input"
+                    value={formData.schoolEmail}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('schoolEmail', true)}
+                    onBlur={() => setFocusState('schoolEmail', false)}
+                    required
+                    autoComplete="email"
+                    placeholder=" "
+                  />
+                  <label htmlFor="schoolEmail" className="reg-float-label">{t('auth.reg.schoolEmail')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
+                {/* School Logo URL (optional) */}
+                <div className={`reg-field ${isActiveField('schoolAvatar') ? 'active' : ''}`}>
+                  <div className="reg-field-icon"><ImageIcon size={15} /></div>
+                  <input
+                    id="schoolAvatar"
+                    type="url"
+                    className="reg-input"
+                    value={formData.schoolAvatar}
+                    onChange={handleChange}
+                    onFocus={() => setFocusState('schoolAvatar', true)}
+                    onBlur={() => setFocusState('schoolAvatar', false)}
+                    autoComplete="url"
+                    placeholder=" "
+                  />
+                  <label htmlFor="schoolAvatar" className="reg-float-label">{t('auth.reg.schoolAvatar')}</label>
+                  <div className="reg-field-line" />
+                </div>
+
                 <button
                   id="reg-submit-btn"
                   type="submit"
@@ -480,9 +749,9 @@ export default function RegisterPage() {
                 <button
                   type="button"
                   className="reg-back-btn"
-                  onClick={() => { setStep(1); setError(''); }}
+                  onClick={() => { setStep(2); setError(''); }}
                 >
-                  <ArrowLeft size={14} /> {t('auth.reg.back')}
+                  <ArrowLeft size={14} /> {t('auth.reg.backSecurity')}
                 </button>
               </form>
             )}

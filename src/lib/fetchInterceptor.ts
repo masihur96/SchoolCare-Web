@@ -20,6 +20,7 @@ export function setupFetchInterceptor() {
       if (
         url.includes('smart-school-backend-production.up.railway.app') &&
         !url.includes('/auth/login') &&
+        !url.includes('/auth/register') &&
         !url.includes('/auth/refresh')
       ) {
         const refreshToken = localStorage.getItem('refreshToken');
